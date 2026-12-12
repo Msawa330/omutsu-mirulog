@@ -1422,6 +1422,9 @@ var CHANGELOG = [
   ]},
   { version:'2026-11-27-1', notes:[
     { c:'デザイン', t:'洗浄液のアイコンの色を緑にしました' }
+  ]},
+  { version:'2026-12-12-1', notes:[
+    { c:'修正', t:'削除した記録が表示に残らないようにしました' }
   ]}
 ];
 var APP_VERSION = CHANGELOG[CHANGELOG.length - 1].version;
@@ -2907,7 +2910,9 @@ function closeBabySettings(){
 }
 
 /* ================= 日別ポップアップ ================= */
-function openDay(date, src){
+var openDayDate = null; /* 日別一覧で表示中の日（描き直し用） */
+function openDay(date, src, keepScroll){
+  openDayDate = startOfDay(date);
   var st = dayStatsFrom(src || records, date);
   $('dayTitle').innerHTML = (date.getMonth()+1) + '月' + date.getDate() + '日（' + wdSpan(date) + '）の記録';
   /* 回数のまとめは出さず、その日の記録を「今日のログ」と同じ並びで出す。体重がある日は体重と前日比だけ出す */
@@ -2930,7 +2935,7 @@ function openDay(date, src){
   }
   $('dayOverlay').classList.remove('hidden');
   var daySheet = $('dayOverlay').querySelector('.sheet');
-  if(daySheet) daySheet.scrollTop = 0;
+  if(daySheet && !keepScroll) daySheet.scrollTop = 0;
 }
 $('dayCloseBtn').addEventListener('click', function(){ $('dayOverlay').classList.add('hidden'); refreshScrollLock(); });
 $('dayCloseXBtn').addEventListener('click', function(){ $('dayOverlay').classList.add('hidden'); refreshScrollLock(); });
@@ -3124,7 +3129,10 @@ function apiFetchAttempt(path, options, retried){
     if(!res.ok){
       return res.json().catch(function(){ return {}; }).then(function(j){
         var msg = (j && j.error && j.error.message) ? j.error.message : ('HTTP ' + res.status);
-        throw new Error(msg);
+        var err = new Error(msg);
+        err.status = res.status;
+        if(j && j.error && j.error.status) err.code = j.error.status;
+        throw err;
       });
     }
     if(res.status === 204) return null;
@@ -3219,6 +3227,86 @@ var loadRecordsPromise = null;
    映っていない間もここから合流させ、「前回」表示や今日のログから
    消えないようにする。一覧側で確認できたら登録を解除する */
 var localPending = {};
+/* この端末で削除を確定した記録（id→true）。削除の応答より前に始まった
+   一覧取得が古い結果（削除前の記録入り）を返しても、消した記録が
+   表示に復活しないよう、取得結果からも取り除くために使う */
+var deletedIds = {};
+/* サーバー側ですでに削除されていたことを示すエラーか
+   （Google Calendar は削除済みイベントへの削除・更新に 410 を返す） */
+function isGoneError(err){
+  if(!err) return false;
+  if(err.status === 410) return true;
+  return /resource has been deleted/i.test(String(err.message || ''));
+}
+/* 開いている表示をすべて描き直す（今日のログ・7日グリッド・統計・
+   開いているシート類まで、記録の増減を即座に全表示へ反映する） */
+function renderAllViews(){
+  renderAll();
+  if(!$('weekOverlay').classList.contains('hidden')) renderWeekOverlay();
+  if(!$('allMonthsOverlay').classList.contains('hidden')) renderAllMonths();
+  if(openDayDate && !$('dayOverlay').classList.contains('hidden')) openDay(openDayDate, logSource(), true);
+}
+function findLocalRecord(id){
+  var i;
+  for(i=0;i<records.length;i++){ if(records[i].id===id) return records[i]; }
+  if(archiveRecords){
+    for(i=0;i<archiveRecords.length;i++){ if(archiveRecords[i].id===id) return archiveRecords[i]; }
+  }
+  return null;
+}
+/* 記録をローカルの全データ（records・アーカイブ・表示キャッシュ）から
+   取り除き、全ての表示から即座に消す */
+function removeLocalRecord(id){
+  if(!id) return;
+  if(localPending[id]) delete localPending[id];
+  records = records.filter(function(r){ return r.id !== id; });
+  if(archiveRecords) archiveRecords = archiveRecords.filter(function(r){ return r.id !== id; });
+  saveRecordsCache();
+  renderAllViews();
+}
+function markDeletedLocally(id){
+  if(!id) return;
+  deletedIds[id] = true;
+  removeLocalRecord(id);
+}
+/* 削除が「すでに削除済み」以外の理由で失敗したとき、楽観的に消した
+   記録を元の場所へ戻す */
+function restoreLocalRecord(snapshot){
+  if(!snapshot || !snapshot.rec) return;
+  var rec = snapshot.rec;
+  if(deletedIds[rec.id]) delete deletedIds[rec.id];
+  if(snapshot.inRecords && !records.some(function(r){ return r.id === rec.id; })){
+    records.push(rec);
+    records.sort(function(a,b){ return b.start - a.start; });
+  }
+  if(snapshot.inArchive && archiveRecords && !archiveRecords.some(function(r){ return r.id === rec.id; })){
+    archiveRecords.push(rec);
+    archiveRecords.sort(function(a,b){ return b.start - a.start; });
+  }
+  saveRecordsCache();
+  renderAllViews();
+}
+function snapshotLocalRecord(rec){
+  if(!rec) return null;
+  return {
+    rec: findLocalRecord(rec.id) || rec,
+    inRecords: records.some(function(r){ return r.id === rec.id; }),
+    inArchive: !!(archiveRecords && archiveRecords.some(function(r){ return r.id === rec.id; }))
+  };
+}
+/* サーバーから取得した範囲 [from, to) の中にあったはずの記録が
+   取得結果に無ければ、相手の端末などで削除されたものとして
+   records・アーカイブの両方から取り除く。取得範囲外の古い記録と、
+   保存直後で一覧にまだ映っていない記録（localPending）は残す */
+function pruneMissingInRange(seen, from, to){
+  var keep = function(r){
+    if(deletedIds[r.id]) return false;
+    if(seen[r.id] || localPending[r.id]) return true;
+    return r.start < from || r.start >= to;
+  };
+  records = records.filter(keep);
+  if(archiveRecords) archiveRecords = archiveRecords.filter(keep);
+}
 function loadRecords(silent){
   if(!accessToken) return Promise.resolve();
   if(loadRecordsPromise) return loadRecordsPromise;
@@ -3234,19 +3322,29 @@ function loadRecords(silent){
     .then(function(list){
       /* 取得中に別の読み込みが始まっていたら、この結果は古いので捨てる */
       if(seq !== loadSeq) return;
+      var complete = list.complete !== false;
       var seen = {};
       list.forEach(function(r){ seen[r.id] = true; });
+      /* 取得範囲内にあったはずの記録がサーバー側に無ければ
+         （相手の端末で削除された場合など）、アーカイブ側に残った
+         控えからも取り除く。records だけ差し替えても、7日グリッドや
+         統計はアーカイブと統合して表示するため、そちらに残ると
+         消したはずの記録が表示に復活してしまう。
+         全件を取り切れていない取得では、無い＝削除とは言えないので
+         突き合わせはしない */
+      if(complete) pruneMissingInRange(seen, from, to);
+      list = list.filter(function(r){ return !deletedIds[r.id]; });
       for(var pid in localPending){
         if(!Object.prototype.hasOwnProperty.call(localPending, pid)) continue;
         if(seen[pid]){ delete localPending[pid]; }
-        else list.push(localPending[pid]);
+        else if(!deletedIds[pid]) list.push(localPending[pid]);
       }
       list.sort(function(a,b){ return b.start - a.start; });
       if(list.length > 600) list = list.slice(0, 600);
       records = list;
       recordsLoaded = true;
       saveRecordsCache();
-      renderAll();
+      renderAllViews();
       scheduleSyncReminder();
       loadArchive(100);
       if(!silent) setStatus('');
@@ -3266,7 +3364,7 @@ function loadRecords(silent){
    表示が取りこぼれない */
 function registerLocalRecord(ev){
   var r = ev ? parseEvent(ev) : null;
-  if(!r) return;
+  if(!r || deletedIds[r.id]) return;
   localPending[r.id] = r;
   var found = false, i;
   for(i=0;i<records.length;i++){
@@ -3287,7 +3385,7 @@ function registerLocalRecord(ev){
     }
   }
   saveRecordsCache();
-  renderAll();
+  renderAllViews();
 }
 /* ================= ログ用アーカイブ取得（月間集計用・ページネーション） ================= */
 var archiveRecords = null;
@@ -3296,6 +3394,10 @@ var archiveFetchedAt = 0;
 var archiveLoading = false;
 function fetchEventsRange(from, to, maxItems){
   var all = [];
+  /* 範囲内の全件を取り切れたかどうか。取り切れていない取得結果では
+     「結果に無い＝サーバー側で削除された」とは言えないため、
+     呼び出し側の突き合わせ（pruneMissingInRange）を止める目印にする */
+  all.complete = true;
   function page(pageToken){
     var qs = '?timeMin=' + encodeURIComponent(from.toISOString()) +
              '&timeMax=' + encodeURIComponent(to.toISOString()) +
@@ -3308,6 +3410,7 @@ function fetchEventsRange(from, to, maxItems){
         if(r) all.push(r);
       }
       if(data && data.nextPageToken && all.length < maxItems) return page(data.nextPageToken);
+      if(data && data.nextPageToken) all.complete = false;
       return all;
     });
   }
@@ -3325,16 +3428,20 @@ function loadArchive(daysBack){
   var from = startOfDay(now); from.setDate(from.getDate() - span);
   var to = startOfDay(now); to.setDate(to.getDate() + 2);
   fetchEventsRange(from, to, 2500).then(function(list){
+    var complete = list.complete !== false;
+    var seen = {};
+    list.forEach(function(r){ seen[r.id] = true; });
+    /* 取得範囲内にあったはずの記録がサーバー側に無ければ、
+       records 側に残った控えからも取り除く（アーカイブだけ
+       差し替えても、今日のログ等は records を表示するため） */
+    if(complete) pruneMissingInRange(seen, from, to);
+    list = list.filter(function(r){ return !deletedIds[r.id]; });
     list.sort(function(a,b){ return b.start - a.start; });
     archiveRecords = list;
     archiveSpan = span;
     archiveFetchedAt = Date.now();
     saveRecordsCache();
-    renderRemind();
-    renderMonths();
-    renderDays();
-    if(!$('weekOverlay').classList.contains('hidden')) renderWeekOverlay();
-    if(!$('allMonthsOverlay').classList.contains('hidden')) renderAllMonths();
+    renderAllViews();
   }).catch(function(){
   }).then(function(){ archiveLoading = false; setLoadNotes(false); });
 }
@@ -3553,30 +3660,50 @@ function saveEdit(rec, when, updated){
     closeEdit();
     /* リマインド登録は60秒デバウンス後。ここでの読み込みは画面表示用 */
     scheduleDelayedReminderSync();
-    return loadRecords(true);
+    loadRecords(true);
   }).catch(function(err){
+    if(isGoneError(err)){
+      /* すでに削除されていた記録：エラーにせず、ローカルの全データから
+         取り除いて全表示から消し、編集ポップアップを閉じる */
+      setStatus('');
+      markDeletedLocally(rec.id);
+      closeEdit();
+      scheduleDelayedReminderSync();
+      loadRecords(true);
+      return;
+    }
     if(!$('editOverlay').classList.contains('hidden')) sheetError('editOverlay', '保存できませんでした：' + err.message);
     else setStatus('保存できませんでした：' + err.message, true);
   }).then(function(){ setBusy(false); });
 }
 function deleteRecord(rec){
-  if(busy) return;
+  if(busy || !rec) return;
   setBusy(true);
+  var snapshot = snapshotLocalRecord(rec);
+  /* 削除を確定したら、サーバーの応答を待たずにまずローカルの
+     全データから消して全表示へ反映し、編集ポップアップを閉じる */
+  markDeletedLocally(rec.id);
+  closeEdit();
   setStatus('削除中…');
   apiFetch('/calendars/' + encodeURIComponent(calendarId) + '/events/' + encodeURIComponent(rec.id), {
     method: 'DELETE'
   }).then(function(){
     setStatus('');
-    closeEdit();
-    /* 保存直後のローカル登録が残っていると、消した記録が合流で
-       復活してしまうため、削除が成功したら登録も外す */
-    if(rec && rec.id && localPending[rec.id]) delete localPending[rec.id];
     /* リマインド登録は60秒デバウンス後。ここでの読み込みは画面表示用 */
     scheduleDelayedReminderSync();
-    return loadRecords(true);
+    loadRecords(true);
   }).catch(function(err){
-    if(!$('editOverlay').classList.contains('hidden')) sheetError('editOverlay', '削除できませんでした：' + err.message);
-    else setStatus('削除できませんでした：' + err.message, true);
+    if(isGoneError(err)){
+      /* すでに削除されていた記録：削除成功として扱う（ローカルからは
+         上で消し済みなので、エラー表示で残さない） */
+      setStatus('');
+      scheduleDelayedReminderSync();
+      loadRecords(true);
+      return;
+    }
+    /* 本当に削除できなかった場合だけ、消した記録を元に戻す */
+    restoreLocalRecord(snapshot);
+    setStatus('削除できませんでした：' + err.message, true);
   }).then(function(){ setBusy(false); });
 }
 
@@ -3911,6 +4038,7 @@ $('signoutBtn').addEventListener('click', function(){
   clearRecordsCache();
   settleTokenWaiters(false);
   accessToken = null; tokenExpiry = 0; records = []; archiveRecords = null; archiveSpan = 0;
+  localPending = {}; deletedIds = {};
   renderAll(); updateAuthUI(); setStatus('');
 });
 /* ================= 再読み込みボタン（最新版チェック付き） =================
