@@ -431,6 +431,8 @@
   .wk-sumrow.breast{background:var(--breast-bg); color:var(--breast);}
   .wk-sumrow.milk{background:var(--milk-bg); color:#8a6503;}
   .wk-sumrow.weight{background:var(--weight-bg); color:var(--weight); font-size:11px;}
+  /* 体重の記録が無い日に出す1日あたりの平均増減（推定値なので小さく薄く） */
+  .wk-sumrow.weight .wavg{font-size:9px; opacity:.65;}
   .wk-sumrow.memo{background:#eef0ee; color:#7a8288;}
   .wk-axis{
     font-size:9px; font-weight:700; color:#b6bcb6;
@@ -1425,6 +1427,9 @@ var CHANGELOG = [
   ]},
   { version:'2026-12-12-1', notes:[
     { c:'修正', t:'削除した記録が表示に残らないようにしました' }
+  ]},
+  { version:'2026-12-17-1', notes:[
+    { c:'表示', t:'7日間のログで体重の無い日に平均の増加量を表示するようにしました' }
   ]}
 ];
 var APP_VERSION = CHANGELOG[CHANGELOG.length - 1].version;
@@ -2128,6 +2133,25 @@ function fmtDayDiff(diff){
   if(diff < 0) return '−' + Math.abs(diff);
   return '±0';
 }
+/* 7日間ログの体重行：その日に記録が無く、前後の測定に挟まれている日は、
+   その区間の増減を日数で割った1日あたりの平均増減（整数）を返す。
+   表示範囲より前の測定も使う。前後どちらかに測定が無い日は null */
+function dayWeightAvgDiff(d){
+  var log = babySettings.weightLog || [];
+  if(log.length < 2) return null;
+  var ds = fmtDateStr(d);
+  var prev = null, next = null;
+  for(var i=0;i<log.length;i++){
+    if(log[i].d < ds) prev = log[i];
+    else if(log[i].d > ds){ if(!next || log[i].d === next.d) next = log[i]; }
+    else return null;
+  }
+  if(!prev || !next) return null;
+  function utc(ds2){ var p = ds2.split('-'); return Date.UTC(+p[0], +p[1] - 1, +p[2]); }
+  var days = Math.round((utc(next.d) - utc(prev.d)) / 86400000);
+  if(!(days > 0)) return null;
+  return Math.round((next.w - prev.w) / days);
+}
 /* 7日間ログの日付下に重ねる体重行（記録が無い日は空文字＝行なし） */
 function dayWeightLineHTML(d){
   var info = dayWeightInfo(d);
@@ -2158,7 +2182,8 @@ function dayRowHTML(d, st){
    同じセル内のチップの並びは種類順（おしっこ→うんち→母乳→ミルク→体重→メモ）で固定し、
    同じ種類同士は時刻順。集計の行は上から おしっこ・うんち・母乳・ミルク・
    体重・メモ の順で、おしっこ・うんちは回数、母乳・ミルクは量の合計（単位なし）、
-   体重はgの数値（記録のない日は空白）、メモは件数を出す。
+   体重はgの数値（記録のない日は、前後の測定に挟まれていれば1日あたりの
+   平均増減を小さく出し、挟まれていなければ空白）、メモは件数を出す。
    チップをタップすると、その日の記録一覧が開く（他のチップと同じ） */
 function wkSumRowHTML(kind, valHTML){
   return '<div class="wk-sumrow ' + kind + '"><span>' + valHTML + '</span></div>';
@@ -2195,6 +2220,7 @@ function buildWeekGridHTML(days, src, highlightDay, isCurrentWeek){
   days.forEach(function(d){
     var st = dayStatsFrom(src, d);
     var wInfo = dayWeightInfo(d);
+    var wAvg = wInfo ? null : dayWeightAvgDiff(d);
     html += '<div class="wk-head' + (sameDay(d, highlightDay) ? ' today-col' : '') + '" data-dayts="' + startOfDay(d).getTime() + '" role="button" tabindex="0" aria-label="' + fmtMD(d) + 'の記録を一覧で見る">' +
       '<span class="wk-md">' + fmtMD(d) + '</span>' +
       '<span class="wk-wd' + wdClass(d) + '">（' + WD[d.getDay()] + '）</span>' +
@@ -2203,7 +2229,7 @@ function buildWeekGridHTML(days, src, highlightDay, isCurrentWeek){
       wkSumRowHTML('poop', st.poop ? String(st.poop) : wkNone()) +
       wkSumRowHTML('breast', st.breast ? String(st.breast) : wkNone()) +
       wkSumRowHTML('milk', st.milk ? String(st.milk) : wkNone()) +
-      wkSumRowHTML('weight', wInfo ? wInfo.w.toLocaleString('ja-JP') : '') +
+      wkSumRowHTML('weight', wInfo ? wInfo.w.toLocaleString('ja-JP') : (wAvg !== null ? '<span class="wavg">' + fmtDayDiff(wAvg) + '</span>' : '')) +
       wkSumRowHTML('memo', st.memo ? String(st.memo) : wkNone()) +
       '</div></div>';
   });
